@@ -129,10 +129,11 @@ class RequestExtractor:
                 SystemMessage(PROMPT),
                 HumanMessage(json.dumps({"context": context, "current_message": content}, ensure_ascii=False)),
             ])
+        except ModelCallFailed as exc:
+            raise model_unavailable(exc.detail, "诉求识别") from None
+        try:
             if len(reply.tool_calls) != 1 or reply.tool_calls[0]["name"] != "IntakeUpdate":
                 raise ValueError("missing intake tool call")
             return IntakeUpdate.model_validate(reply.tool_calls[0]["args"])
-        except ModelCallFailed as exc:
-            raise model_unavailable(exc.detail, "诉求识别") from None
         except ValueError:
             raise IntakeUnavailable("模型未返回有效的识别结果，本轮消息未保存，已有信息保留，请重试。") from None

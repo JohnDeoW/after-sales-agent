@@ -7,16 +7,26 @@ import httpx
 import openai
 from langchain_core.exceptions import ModelTimeoutError
 
-TIMEOUT_ERRORS = (openai.APITimeoutError, httpx.TimeoutException, TimeoutError, ModelTimeoutError)
-DECODING_ERRORS = (httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError)
-# 只把上游响应/流式解析帧抛出的 ValueError 归为上游故障，避免吞掉本地 bind_tools 等编程错误。
+try:
+    import httpx2
+except ImportError:  # pragma: no cover
+    httpx2 = None
+
+
+def _http_errors(name: str) -> tuple[type[BaseException], ...]:
+    # openai 3.x / langchain-openai 底层使用 httpx2，与 httpx 的异常基类互不继承，需同时纳入。
+    return tuple(getattr(mod, name) for mod in (httpx, httpx2) if mod is not None and hasattr(mod, name))
+
+
+WRAPPER_ERRORS = (openai.APIError, *_http_errors("HTTPError"))
+TIMEOUT_ERRORS = (openai.APITimeoutError, TimeoutError, ModelTimeoutError, *_http_errors("TimeoutException"))
+DECODING_ERRORS = (json.JSONDecodeError, UnicodeDecodeError, *_http_errors("DecodingError"))
+TRANSPORT_ERRORS = (openai.APIConnectionError, *_http_errors("TransportError"))
+# 只把 Responses / 流式解析最内层抛出帧的裸 ValueError 归为上游故障，避免吞掉本地 bind_tools 或流内其他异常。
 UPSTREAM_VALUE_ERROR_FRAMES = (
     ("langchain_openai.", frozenset({
         "_construct_lc_result_from_responses_api",
         "_convert_responses_chunk_to_generation_chunk",
-        "_create_chat_result",
-        "_update_token_usage",
-        "_oai_structured_outputs_parser",
     })),
     ("langchain_core.language_models.chat_models", frozenset({
         "generate_from_stream",
@@ -43,25 +53,29 @@ def _cause_chain(exc: BaseException):
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         yield current
-        current = current.__cause__ or current.__context__
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__suppress_context__:
+            current = None
+        else:
+            current = current.__context__
 
 
 def _is_upstream_value_error(exc: BaseException) -> bool:
-    if not isinstance(exc, ValueError):
+    if type(exc) is not ValueError or exc.__traceback__ is None:
         return False
     tb = exc.__traceback__
-    while tb is not None:
-        module = tb.tb_frame.f_globals.get("__name__", "")
-        name = tb.tb_frame.f_code.co_name
-        if any(module.startswith(prefix) and name in frames for prefix, frames in UPSTREAM_VALUE_ERROR_FRAMES):
-            return True
+    while tb.tb_next is not None:
         tb = tb.tb_next
-    return False
+    module = tb.tb_frame.f_globals.get("__name__", "")
+    name = tb.tb_frame.f_code.co_name
+    return any(module.startswith(prefix) and name in frames for prefix, frames in UPSTREAM_VALUE_ERROR_FRAMES)
 
 
 def classify_model_error(exc) -> dict | None:
     """区分超时、连接失败、限流和上游错误；其余异常不属于模型服务故障，原样抛出。"""
-    chain = list(_cause_chain(exc))
+    # 仅在异常本身是 SDK/HTTP 包装异常时沿因果链解包，避免把 except TimeoutError/JSONDecodeError 块内的本地 bug 误判为模型故障。
+    chain = list(_cause_chain(exc)) if isinstance(exc, WRAPPER_ERRORS) else [exc]
     if any(isinstance(item, TIMEOUT_ERRORS) for item in chain):
         category = "timeout"
     elif isinstance(exc, openai.RateLimitError):
@@ -69,9 +83,9 @@ def classify_model_error(exc) -> dict | None:
     elif isinstance(exc, openai.APIStatusError):
         category = "upstream_error"
     elif any(isinstance(item, DECODING_ERRORS) for item in chain):
-        # OpenAI SDK 会把响应解压失败（如 gzip DecodingError）包装成 APIConnectionError；先于断连判定，不按断连重试。
+        # OpenAI SDK 会把响应解压失败（如 httpx2 gzip DecodingError）包装成 APIConnectionError；先于断连判定，不按断连重试。
         category = "upstream_error"
-    elif isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
+    elif isinstance(exc, TRANSPORT_ERRORS):
         category = "connection"
     elif isinstance(exc, openai.APIError) or _is_upstream_value_error(exc):
         category = "upstream_error"

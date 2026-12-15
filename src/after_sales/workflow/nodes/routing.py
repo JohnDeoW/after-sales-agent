@@ -177,8 +177,8 @@ def recognize(s: State, runtime: Runtime[TurnContext]) -> dict:
     owned = ctx.deps.customers.list_orders(ctx.session_id)
 
     def extract():
+        value = ctx.deps.extractor(ctx.content, build_context(context, s["current_order"], s["proposal"], orders_summary(owned)))
         try:
-            value = ctx.deps.extractor(ctx.content, build_context(context, s["current_order"], s["proposal"], orders_summary(owned)))
             return IntakeUpdate.model_validate(value)
         except ValidationError:
             raise IntakeUnavailable("模型未返回有效的识别结果，本轮消息未保存，已有信息保留，请重试。") from None
