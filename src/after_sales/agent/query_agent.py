@@ -12,15 +12,19 @@ import json
 import threading
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import RunnableConfig, ensure_config
+from langchain_core.runnables import RunnableConfig, RunnableLambda, ensure_config
 from langchain_core.tools import StructuredTool
 
+from after_sales.agent.intake import model_unavailable
+from after_sales.agent.llm import ainvoke_with_retry, invoke_with_retry
 from after_sales.tools.registry import READ_ONLY_TOOLS
 from after_sales.tools.scope import scope
+from after_sales.workflow.runtime import ModelCallFailed
+from after_sales.workflow.tracing import MODEL_TAG
 
 AGENT_NAME = "QueryAgent"
 MAX_MODEL_CALLS = 1
@@ -69,6 +73,26 @@ class _BackgroundLoop:
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
 
+class _ModelCallMiddleware(AgentMiddleware):
+    """把 QueryAgent 的模型调用纳入统一的故障分类、重试与轨迹记录（同步与异步路径一致）。"""
+
+    def wrap_model_call(self, request, handler):
+        def run(_):
+            try:
+                return invoke_with_retry(handler, request)
+            except ModelCallFailed as exc:
+                raise model_unavailable(exc.detail, "查询工具选择") from None
+        return RunnableLambda(run, name=AGENT_NAME).with_config(tags=[MODEL_TAG]).invoke(None)
+
+    async def awrap_model_call(self, request, handler):
+        async def arun(_):
+            try:
+                return await ainvoke_with_retry(handler, request)
+            except ModelCallFailed as exc:
+                raise model_unavailable(exc.detail, "查询工具选择") from None
+        return await RunnableLambda(arun, name=AGENT_NAME).with_config(tags=[MODEL_TAG]).ainvoke(None)
+
+
 class QueryAgent:
     def __init__(self, model: BaseChatModel, mcp=None):
         self.mcp = mcp
@@ -78,7 +102,8 @@ class QueryAgent:
             # 每轮独立的查询子图，不继承主图检查点（主图检查点只保存会话图状态）。
             checkpointer=False,
             middleware=[ModelCallLimitMiddleware(run_limit=MAX_MODEL_CALLS, exit_behavior="end"),
-                        ToolCallLimitMiddleware(run_limit=MAX_TOOL_CALLS, exit_behavior="continue")])
+                        ToolCallLimitMiddleware(run_limit=MAX_TOOL_CALLS, exit_behavior="continue"),
+                        _ModelCallMiddleware()])
 
     def run(self, content: str, facts: dict) -> dict:
         """返回成功的查询 [(工具名, 参数, 结果)]，以及是否因调用上限、参数无效或查询失败而停止。"""

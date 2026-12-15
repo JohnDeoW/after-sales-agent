@@ -1,9 +1,28 @@
 """工作流的预算配置、错误类型和轨迹摘要；不记录提示词、密钥或思维链。"""
 
+import json
 from dataclasses import dataclass
 
 import httpx
 import openai
+from langchain_core.exceptions import ModelTimeoutError
+
+TIMEOUT_ERRORS = (openai.APITimeoutError, httpx.TimeoutException, TimeoutError, ModelTimeoutError)
+DECODING_ERRORS = (httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError)
+# 只把上游响应/流式解析帧抛出的 ValueError 归为上游故障，避免吞掉本地 bind_tools 等编程错误。
+UPSTREAM_VALUE_ERROR_FRAMES = (
+    ("langchain_openai.", frozenset({
+        "_construct_lc_result_from_responses_api",
+        "_convert_responses_chunk_to_generation_chunk",
+        "_create_chat_result",
+        "_update_token_usage",
+        "_oai_structured_outputs_parser",
+    })),
+    ("langchain_core.language_models.chat_models", frozenset({
+        "generate_from_stream",
+        "agenerate_from_stream",
+    })),
+)
 
 
 class ModelCallFailed(RuntimeError):
@@ -18,15 +37,43 @@ class RetryableModelError(ModelCallFailed):
     """连接失败或上游 5xx；交给 Runnable.with_retry 重试一次。"""
 
 
+def _cause_chain(exc: BaseException):
+    seen = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _is_upstream_value_error(exc: BaseException) -> bool:
+    if not isinstance(exc, ValueError):
+        return False
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__", "")
+        name = tb.tb_frame.f_code.co_name
+        if any(module.startswith(prefix) and name in frames for prefix, frames in UPSTREAM_VALUE_ERROR_FRAMES):
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def classify_model_error(exc) -> dict | None:
     """区分超时、连接失败、限流和上游错误；其余异常不属于模型服务故障，原样抛出。"""
-    if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
+    chain = list(_cause_chain(exc))
+    if any(isinstance(item, TIMEOUT_ERRORS) for item in chain):
         category = "timeout"
-    elif isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
-        category = "connection"
     elif isinstance(exc, openai.RateLimitError):
         category = "rate_limit"
     elif isinstance(exc, openai.APIStatusError):
+        category = "upstream_error"
+    elif any(isinstance(item, DECODING_ERRORS) for item in chain):
+        # OpenAI SDK 会把响应解压失败（如 gzip DecodingError）包装成 APIConnectionError；先于断连判定，不按断连重试。
+        category = "upstream_error"
+    elif isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
+        category = "connection"
+    elif isinstance(exc, openai.APIError) or _is_upstream_value_error(exc):
         category = "upstream_error"
     else:
         return None

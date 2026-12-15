@@ -24,6 +24,11 @@ MODEL_TAG = "model_step"
 TOOL_TAG = "tool_call"
 
 
+def _selected_tools(message) -> list[dict]:
+    return [{"name": call["name"], "args": {k: v for k, v in call["args"].items() if k in TRACE_ARGS}}
+            for call in getattr(message, "tool_calls", None) or []]
+
+
 class TraceHandler(BaseCallbackHandler):
     raise_error = True
     run_inline = True  # 异步子图（经 MCP 的查询）中也按发生顺序同步记录
@@ -129,6 +134,11 @@ class TraceHandler(BaseCallbackHandler):
                     owner.setdefault("model_metrics", {"attempts": 1, "first_chunk_ms": None})["attempts"] = attempt
 
     def on_chain_end(self, outputs, *, run_id, **kwargs):
+        entry = self._open.get(run_id)
+        if entry and entry[0]["kind"] == "model" and hasattr(outputs, "result") and isinstance(outputs.result, list):
+            # Agent 子图经中间件包装模型调用时，从返回的 ModelResponse 提取所选工具写入轨迹。
+            message = next((item for item in outputs.result if hasattr(item, "tool_calls")), None)
+            outputs = {"selected_tools": _selected_tools(message)}
         self._finish(run_id, output=outputs)
 
     def on_chain_error(self, error, *, run_id, **kwargs):
@@ -178,9 +188,7 @@ class TraceHandler(BaseCallbackHandler):
             for key in ("input_tokens", "output_tokens", "total_tokens"):
                 self.tokens[key] = self.tokens.get(key, 0) + usage.get(key, 0)
         if run_id in self._open:
-            self._finish(run_id, output={"selected_tools": [
-                {"name": call["name"], "args": {k: v for k, v in call["args"].items() if k in TRACE_ARGS}}
-                for call in getattr(message, "tool_calls", None) or []]})
+            self._finish(run_id, output={"selected_tools": _selected_tools(message)})
 
     def on_llm_error(self, error, *, run_id, **kwargs):
         self._finish(run_id, error=error)

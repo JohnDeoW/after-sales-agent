@@ -61,7 +61,7 @@ def model_unavailable(detail: dict, step: str) -> IntakeUnavailable:
         "timeout": "模型响应超时，未在等待上限内返回结果",
         "connection": "无法连接模型服务（网络或中转站连接失败）",
         "rate_limit": "模型服务请求过于频繁（HTTP 429）",
-        "upstream_error": f"模型服务返回错误（HTTP {status}）",
+        "upstream_error": f"模型服务返回错误（HTTP {status}）" if status and status >= 400 else "模型服务返回异常响应",
     }[detail["category"]]
     return IntakeUnavailable(f"{reason}，{step}未完成。本轮消息未保存，已有信息保留，请稍后重试。", detail)
 
